@@ -1,0 +1,39 @@
+# Emacs
+*.elc
+*~
+*.~
+\#*\#
+.\#*
+.DS_Store
+
+# API Keys (NEVER commit these!)
+*-api-key.el
+secrets.el
+.env
+
+# Backups
+*.backup
+*.bak
+
+# Compiled
+*.elc
+*.eln
+
+# Temporary
+*.tmp
+.emacs.desktop
+.emacs.desktop.lock
+auto-save-list
+tramp
+.\#*
+
+# Project specific
+.dir-locals.el
+projectile-bookmarks.eld
+
+# Network cache
+url/
+network-security.data
+
+# LSP
+.lsp-session-*
