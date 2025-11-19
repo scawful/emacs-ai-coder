@@ -103,6 +103,36 @@ Valid values: 'ollama, 'claude, 'openai, 'gemini."
   :type 'string
   :group 'emacs-ai-coder)
 
+(defcustom ai-coder-project-context-files
+  '(("yaze" . ("CMakeLists.txt"
+               "docs/BUILD-GUIDE.md"
+               "src/app/editor/editor.h"
+               "src/lib/rom/rom.h"))
+    ("Oracle-of-Secrets" . ("Core/symbols.asm"
+                            "Docs/GEMINI.md")))
+  "Alist of project names and their context files."
+  :type '(alist :key-type string :value-type (repeat string))
+  :group 'emacs-ai-coder)
+
+(defun ai-coder--get-project-specific-context ()
+  "Get project-specific context based on `ai-coder-project-context-files`."
+  (let* ((project (project-current))
+         (project-name (when project (file-name-nondirectory (directory-file-name (project-root project))))))
+    (when (and project-name (assoc project-name ai-coder-project-context-files))
+      (let ((context-files (cdr (assoc project-name ai-coder-project-context-files)))
+            (project-root (project-root project))
+            (context-str ""))
+        (dolist (file context-files)
+          (let ((file-path (expand-file-name file project-root)))
+            (when (file-exists-p file-path)
+              (with-temp-buffer
+                (insert-file-contents file-path)
+                (setq context-str (concat context-str
+                                          (format "\n\n--- Context from %s ---\n\n" file)
+                                          (buffer-string)))))))
+        context-str))))
+
+
 ;;; State Management
 
 (defvar ai-coder--conversation-history nil
@@ -170,7 +200,6 @@ Valid values: 'ollama, 'claude, 'openai, 'gemini."
 (defun ai-coder--send-request (backend messages callback)
   "Send request to BACKEND with MESSAGES and call CALLBACK with response."
   (pcase backend
-    ('ollama (ai-coder--ollama-request messages callback))
     ('claude (ai-coder--claude-request messages callback))
     ('openai (ai-coder--openai-request messages callback))
     ('gemini (ai-coder--gemini-request messages callback))
@@ -178,31 +207,47 @@ Valid values: 'ollama, 'claude, 'openai, 'gemini."
 
 ;;; Ollama Backend
 
-(defun ai-coder--ollama-request (messages callback)
-  "Send request to Ollama with MESSAGES and call CALLBACK."
-  (let* ((url-request-method "POST")
-         (url-request-extra-headers
-          '(("Content-Type" . "application/json")))
-         (url-request-data
-          (encode-coding-string
-           (json-encode
-            `((model . ,ai-coder-ollama-model)
-              (messages . ,(vconcat (reverse messages)))
-              (stream . :json-false)))
-           'utf-8)))
-    (url-retrieve
-     (concat ai-coder-ollama-url "/api/chat")
-     (lambda (status)
-       (if (plist-get status :error)
-           (message "Ollama error: %s" (plist-get status :error))
-         (goto-char (point-min))
-         (re-search-forward "^$" nil t)
-         (let* ((json-object-type 'plist)
-                (json-array-type 'vector)
-                (response (json-read))
-                (content (plist-get (plist-get response :message) :content)))
-           (funcall callback content))))
-     nil t)))
+(defun ai-coder--ollama-stream-request (messages)
+  "Send a streaming request to Ollama using curl."
+  (let* ((response-buffer (get-buffer-create "*AI Coder Response*"))
+         (full-response "")
+         (proc (make-process
+                :name "ollama-stream"
+                :buffer (get-buffer-create "*Ollama Stream*") ; Use a temporary buffer for raw output
+                :command `("curl" "-s" "-N"
+                                 ,(concat ai-coder-ollama-url "/api/chat")
+                                 "-H" "Content-Type: application/json"
+                                 "-d" ,(json-encode
+                                        `((model . ,ai-coder-ollama-model)
+                                          (messages . ,(vconcat (reverse messages)))
+                                          (stream . t))))
+                :sentinel (lambda (proc event)
+                            (when (string-match-p "finished" event)
+                              (ai-coder--add-to-history "assistant" full-response)
+                              (kill-buffer (process-buffer proc))
+                              (kill-process proc)))
+                :filter (lambda (proc string)
+                          (with-current-buffer (process-buffer proc)
+                            (insert string)
+                            (goto-char (point-min))
+                            (let ((json-object-type 'plist))
+                              (while (re-search-forward "{" nil t)
+                                (let ((start (match-beginning 0)))
+                                  (goto-char start)
+                                  (let* ((response (json-read))
+                                         (content (plist-get (plist-get response :message) :content)))
+                                    (when content
+                                      (setq full-response (concat full-response content))
+                                      (with-current-buffer response-buffer
+                                        (goto-char (point-max))
+                                        (insert content)
+                                        (sit-for 0))))))))))))
+    (with-current-buffer response-buffer
+      (erase-buffer)
+      (markdown-mode))
+    (pop-to-buffer response-buffer)
+    proc))
+
 
 ;;; Claude Backend
 
@@ -327,21 +372,27 @@ Valid values: 'ollama, 'claude, 'openai, 'gemini."
   (interactive "sAsk AI: ")
   (let ((backend (or ai-coder--current-backend ai-coder-default-backend))
         (context (ai-coder--buffer-context))
-        (project (ai-coder--project-context)))
+        (project (ai-coder--project-context))
+        (project-specific-context (ai-coder--get-project-specific-context)))
     (ai-coder--add-to-history
      "user"
-     (format "%s\n\n%s\n\nQuestion: %s"
+     (format "%s\n\n%s\n\n%s\n\nQuestion: %s"
              (or project "")
              context
+             (or project-specific-context "")
              prompt))
     (message "Asking %s..." backend)
-    (ai-coder--send-request
-     backend
-     (cons (ai-coder--format-message "system" ai-coder-system-prompt)
-           ai-coder--conversation-history)
-     (lambda (response)
-       (ai-coder--add-to-history "assistant" response)
-       (ai-coder--display-response response)))))
+    (if (eq backend 'ollama)
+        (ai-coder--ollama-stream-request
+         (cons (ai-coder--format-message "system" ai-coder-system-prompt)
+               ai-coder--conversation-history))
+      (ai-coder--send-request
+       backend
+       (cons (ai-coder--format-message "system" ai-coder-system-prompt)
+             ai-coder--conversation-history)
+       (lambda (response)
+         (ai-coder--add-to-history "assistant" response)
+         (ai-coder--display-response response))))))
 
 ;;;###autoload
 (defun ai-coder-explain-code ()
